@@ -1,0 +1,303 @@
+import subprocess
+import threading
+import time
+from datetime import datetime
+import cv2
+import numpy as np
+import ipywidgets as widgets
+from IPython.display import display
+import qwiic_scmd
+
+# --- 1. Initialize Qwiic Motor Driver ---
+myMotor = qwiic_scmd.QwiicScmd()
+if not myMotor.connected:
+    print("WARNING: Qwiic Motor Driver not detected on I2C! Check Qwiic cable and VIN power.")
+else:
+    myMotor.begin()
+    time.sleep(0.25)
+    myMotor.enable()
+    print("Motor Driver initialized and enabled.")
+
+# Calibrated motor channels and polarity
+LEFT_MOTOR = 1
+RIGHT_MOTOR = 0
+LEFT_DIR = 1
+RIGHT_DIR = 0
+
+def set_motors(left_speed, right_speed):
+    """Set motor speeds from -255 to 255."""
+    if not myMotor.connected:
+        return
+    left_speed = max(-255, min(255, int(left_speed)))
+    right_speed = max(-255, min(255, int(right_speed)))
+
+    l_dir = LEFT_DIR if left_speed >= 0 else (1 - LEFT_DIR)
+    r_dir = RIGHT_DIR if right_speed >= 0 else (1 - RIGHT_DIR)
+
+    myMotor.set_drive(LEFT_MOTOR, l_dir, abs(left_speed))
+    myMotor.set_drive(RIGHT_MOTOR, r_dir, abs(right_speed))
+
+def stop_motors():
+    set_motors(0, 0)
+
+# --- 2. Build UI Widgets ---
+image_widget = widgets.Image(format="jpeg", width=640, height=480)
+status_label = widgets.Label(value="Camera: Starting... | Motors: Stopped")
+rec_status_label = widgets.Label(value="Recording: Idle")
+
+speed_slider = widgets.IntSlider(
+    value=190, min=120, max=255, step=5,
+    description="Speed:", continuous_update=True,
+    layout=widgets.Layout(width="260px")
+)
+
+turn_ratio_slider = widgets.FloatSlider(
+    value=0.45, min=0.0, max=0.8, step=0.05,
+    description="Curve Ratio:", continuous_update=True,
+    layout=widgets.Layout(width="260px")
+)
+
+key_box = widgets.Text(
+    value="",
+    placeholder="Click here & hold W/A/S/D",
+    continuous_update=True,
+    layout=widgets.Layout(width="240px")
+)
+
+btn_layout = widgets.Layout(width="80px", height="50px")
+btn_fwd   = widgets.Button(description="▲ W",    button_style="primary", layout=btn_layout)
+btn_back  = widgets.Button(description="▼ S",    button_style="primary", layout=btn_layout)
+btn_left  = widgets.Button(description="◀ A",    button_style="info",    layout=btn_layout)
+btn_right = widgets.Button(description="▶ D",    button_style="info",    layout=btn_layout)
+btn_stop  = widgets.Button(description="■ STOP", button_style="danger",  layout=btn_layout)
+
+btn_record = widgets.Button(
+    description="● Start Recording",
+    button_style="success",
+    layout=widgets.Layout(width="250px", height="40px")
+)
+
+btn_cam_stop = widgets.Button(
+    description="Shutdown All",
+    button_style="warning",
+    layout=widgets.Layout(width="250px", height="40px")
+)
+
+spacer = widgets.Box(layout=btn_layout)
+dpad = widgets.VBox([
+    widgets.HBox([spacer, btn_fwd, spacer]),
+    widgets.HBox([btn_left, btn_stop, btn_right]),
+    widgets.HBox([spacer, btn_back, spacer]),
+], layout=widgets.Layout(align_items="center"))
+
+controls_box = widgets.VBox([
+    widgets.HTML("<b>JetBot Drive Controls</b>"),
+    widgets.HTML("<small>Click box below, then hold W/A/S/D (or Space to stop):</small>"),
+    key_box,
+    speed_slider,
+    turn_ratio_slider,
+    dpad,
+    widgets.HTML("<br>"),
+    btn_record,
+    rec_status_label,
+    btn_cam_stop
+], layout=widgets.Layout(padding="10px", align_items="center"))
+
+dashboard = widgets.VBox([
+    widgets.HBox([image_widget, controls_box]),
+    status_label
+])
+display(dashboard)
+
+# --- 3. Video Recording Controls ---
+rec_lock = threading.Lock()
+video_writer = None
+is_recording = False
+current_filename = ""
+
+def toggle_recording(_):
+    global video_writer, is_recording, current_filename
+    with rec_lock:
+        if not is_recording:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            current_filename = "jetbot_rec_" + ts + ".mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            video_writer = cv2.VideoWriter(current_filename, fourcc, 20.0, (640, 480))
+            is_recording = True
+            btn_record.description = "■ Stop Recording"
+            btn_record.button_style = "danger"
+            rec_status_label.value = "REC: " + current_filename
+        else:
+            is_recording = False
+            if video_writer is not None:
+                video_writer.release()
+                video_writer = None
+            btn_record.description = "● Start Recording"
+            btn_record.button_style = "success"
+            rec_status_label.value = "Saved: " + current_filename
+
+btn_record.on_click(toggle_recording)
+
+# --- 4. Motor Command Handler + Auto-Stop Watchdog ---
+last_key_time = 0.0
+is_key_driving = False
+
+def handle_command(cmd):
+    s = speed_slider.value
+    pivot_s = int(s * 0.9)
+    inner_s = int(s * turn_ratio_slider.value)
+
+    if cmd == "FWD":
+        set_motors(s, s)
+        status_label.value = "Forward [W] (L:" + str(s) + ", R:" + str(s) + ")"
+    elif cmd == "BACK":
+        set_motors(-s, -s)
+        status_label.value = "Backward [S] (L:" + str(-s) + ", R:" + str(-s) + ")"
+    elif cmd == "FWD_LEFT":
+        set_motors(inner_s, s)
+        status_label.value = "Curve Forward-Left [W+A] (L:" + str(inner_s) + ", R:" + str(s) + ")"
+    elif cmd == "FWD_RIGHT":
+        set_motors(s, inner_s)
+        status_label.value = "Curve Forward-Right [W+D] (L:" + str(s) + ", R:" + str(inner_s) + ")"
+    elif cmd == "BACK_LEFT":
+        set_motors(-inner_s, -s)
+        status_label.value = "Curve Back-Left [S+A] (L:" + str(-inner_s) + ", R:" + str(-s) + ")"
+    elif cmd == "BACK_RIGHT":
+        set_motors(-s, -inner_s)
+        status_label.value = "Curve Back-Right [S+D] (L:" + str(-s) + ", R:" + str(-inner_s) + ")"
+    elif cmd == "LEFT":
+        set_motors(-pivot_s, pivot_s)
+        status_label.value = "Pivot Left [A] (L:" + str(-pivot_s) + ", R:" + str(pivot_s) + ")"
+    elif cmd == "RIGHT":
+        set_motors(pivot_s, -pivot_s)
+        status_label.value = "Pivot Right [D] (L:" + str(pivot_s) + ", R:" + str(-pivot_s) + ")"
+    else:
+        stop_motors()
+        status_label.value = "Motors: Stopped"
+
+def on_key_input(change):
+    global last_key_time, is_key_driving
+    raw = change["new"].lower()
+    if not raw:
+        return
+
+    key_box.value = ""
+
+    if " " in raw:
+        is_key_driving = False
+        handle_command("STOP")
+        return
+
+    recent = raw[-3:]
+    w = "w" in recent
+    s = "s" in recent
+    a = "a" in recent
+    d = "d" in recent
+
+    if not (w or s or a or d):
+        return
+
+    last_key_time = time.time()
+    is_key_driving = True
+
+    if w and a:
+        handle_command("FWD_LEFT")
+    elif w and d:
+        handle_command("FWD_RIGHT")
+    elif s and a:
+        handle_command("BACK_LEFT")
+    elif s and d:
+        handle_command("BACK_RIGHT")
+    elif w:
+        handle_command("FWD")
+    elif s:
+        handle_command("BACK")
+    elif a:
+        handle_command("LEFT")
+    elif d:
+        handle_command("RIGHT")
+
+key_box.observe(on_key_input, names="value")
+
+btn_fwd.on_click(lambda _: handle_command("FWD"))
+btn_back.on_click(lambda _: handle_command("BACK"))
+btn_left.on_click(lambda _: handle_command("LEFT"))
+btn_right.on_click(lambda _: handle_command("RIGHT"))
+btn_stop.on_click(lambda _: handle_command("STOP"))
+
+# --- 5. Background Threads: Camera Stream + Key-Release Watchdog ---
+stop_event = threading.Event()
+
+def key_watchdog():
+    global is_key_driving
+    while not stop_event.is_set():
+        if is_key_driving and (time.time() - last_key_time > 0.45):
+            is_key_driving = False
+            handle_command("STOP")
+        time.sleep(0.05)
+
+def stream_camera():
+    subprocess.run(["pkill", "-9", "-f", "rpicam"], capture_output=True)
+    cmd = [
+        "rpicam-vid",
+        "-t", "0",
+        "-n",
+        "--hflip",
+        "--vflip",
+        "--mode", "1640:1232",
+        "--width", "640",
+        "--height", "480",
+        "--framerate", "20",
+        "--saturation", "0.0",
+        "--codec", "mjpeg",
+        "-o", "-"
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    status_label.value = "Camera: Live (Max FOV 640x480 Grayscale) | Motors: Stopped"
+    
+    buffer = bytearray()
+    SOI = b"\xff\xd8"
+    EOI = b"\xff\xd9"
+
+    try:
+        while not stop_event.is_set():
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            start = buffer.find(SOI)
+            end = buffer.find(EOI, start + 2) if start != -1 else -1
+            if start != -1 and end != -1:
+                jpg_frame = bytes(buffer[start:end + 2])
+                del buffer[:end + 2]
+                image_widget.value = jpg_frame
+
+                with rec_lock:
+                    if is_recording and video_writer is not None:
+                        arr = np.frombuffer(jpg_frame, dtype=np.uint8)
+                        frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        if frame_bgr is not None:
+                            video_writer.write(frame_bgr)
+    finally:
+        proc.terminate()
+        proc.wait()
+
+def on_shutdown_all(_):
+    global is_key_driving, is_recording, video_writer
+    is_key_driving = False
+    stop_motors()
+    with rec_lock:
+        if is_recording and video_writer is not None:
+            is_recording = False
+            video_writer.release()
+            video_writer = None
+            rec_status_label.value = "Saved: " + current_filename
+    if myMotor.connected:
+        myMotor.disable()
+    stop_event.set()
+    status_label.value = "Shutdown complete: Motors disabled & camera stopped."
+
+btn_cam_stop.on_click(on_shutdown_all)
+
+threading.Thread(target=key_watchdog, daemon=True).start()
+threading.Thread(target=stream_camera, daemon=True).start()
