@@ -1,3 +1,4 @@
+import os
 import subprocess
 import threading
 import time
@@ -7,6 +8,8 @@ import numpy as np
 import ipywidgets as widgets
 from IPython.display import display
 import qwiic_scmd
+
+MSG_FILE = "/tmp/jetbot_msg.txt"
 
 # --- 1. Initialize Qwiic Motor Driver ---
 myMotor = qwiic_scmd.QwiicScmd()
@@ -18,14 +21,12 @@ else:
     myMotor.enable()
     print("Motor Driver initialized and enabled.")
 
-# Calibrated motor channels and polarity
 LEFT_MOTOR = 1
 RIGHT_MOTOR = 0
 LEFT_DIR = 1
 RIGHT_DIR = 0
 
 def set_motors(left_speed, right_speed):
-    """Set motor speeds from -255 to 255."""
     if not myMotor.connected:
         return
     left_speed = max(-255, min(255, int(left_speed)))
@@ -64,6 +65,24 @@ key_box = widgets.Text(
     layout=widgets.Layout(width="240px")
 )
 
+# OLED Message Widgets (continuous_update=False triggers on Enter key)
+msg_input = widgets.Text(
+    value="",
+    placeholder="Type OLED message (max 40 chars)",
+    continuous_update=False,
+    layout=widgets.Layout(width="240px")
+)
+btn_msg_send = widgets.Button(
+    description="Send to Screen",
+    button_style="info",
+    layout=widgets.Layout(width="135px", height="34px")
+)
+btn_msg_clear = widgets.Button(
+    description="Show IP",
+    button_style="",
+    layout=widgets.Layout(width="100px", height="34px")
+)
+
 btn_layout = widgets.Layout(width="80px", height="50px")
 btn_fwd   = widgets.Button(description="▲ W",    button_style="primary", layout=btn_layout)
 btn_back  = widgets.Button(description="▼ S",    button_style="primary", layout=btn_layout)
@@ -92,11 +111,14 @@ dpad = widgets.VBox([
 
 controls_box = widgets.VBox([
     widgets.HTML("<b>JetBot Drive Controls</b>"),
-    widgets.HTML("<small>Click box below, then hold W/A/S/D (or Space to stop):</small>"),
+    widgets.HTML("<small>Click box below, then hold W/A/S/D (Space = stop):</small>"),
     key_box,
     speed_slider,
     turn_ratio_slider,
     dpad,
+    widgets.HTML("<b>Micro OLED Message</b>"),
+    msg_input,
+    widgets.HBox([btn_msg_send, btn_msg_clear]),
     widgets.HTML("<br>"),
     btn_record,
     rec_status_label,
@@ -109,7 +131,31 @@ dashboard = widgets.VBox([
 ])
 display(dashboard)
 
-# --- 3. Video Recording Controls ---
+# --- 3. OLED Message Handler ---
+def send_oled_message(text):
+    clean = text.strip()[:40]
+    with open(MSG_FILE, "w") as f:
+        f.write(clean)
+    if clean:
+        status_label.value = "OLED Message Sent: " + clean
+    else:
+        status_label.value = "OLED Reset to JupyterLab URL"
+
+def on_msg_enter(change):
+    # Pressing Enter inside msg_input submits the value automatically
+    if change["new"] != change["old"]:
+        send_oled_message(change["new"])
+
+msg_input.observe(on_msg_enter, names="value")
+btn_msg_send.on_click(lambda _: send_oled_message(msg_input.value))
+
+def clear_oled_message(_):
+    msg_input.value = ""
+    send_oled_message("")
+
+btn_msg_clear.on_click(clear_oled_message)
+
+# --- 4. Video Recording Controls ---
 rec_lock = threading.Lock()
 video_writer = None
 is_recording = False
@@ -138,7 +184,7 @@ def toggle_recording(_):
 
 btn_record.on_click(toggle_recording)
 
-# --- 4. Motor Command Handler + Auto-Stop Watchdog ---
+# --- 5. Motor Command Handler + Auto-Stop Watchdog ---
 last_key_time = 0.0
 is_key_driving = False
 
@@ -225,7 +271,7 @@ btn_left.on_click(lambda _: handle_command("LEFT"))
 btn_right.on_click(lambda _: handle_command("RIGHT"))
 btn_stop.on_click(lambda _: handle_command("STOP"))
 
-# --- 5. Background Threads: Camera Stream + Key-Release Watchdog ---
+# --- 6. Background Threads: Camera Stream + Key-Release Watchdog ---
 stop_event = threading.Event()
 
 def key_watchdog():
